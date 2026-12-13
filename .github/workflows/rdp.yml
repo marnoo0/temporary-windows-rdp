@@ -24,6 +24,9 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
             throw "Missing repository secret: RDP_PASSWORD"
           }
+          if ($env:RDP_PASSWORD.Length -lt 8) {
+            throw "RDP_PASSWORD must be at least 8 characters"
+          }
 
       - name: Configure RDP securely
         shell: pwsh
@@ -32,36 +35,50 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
 
-          # Enable Remote Desktop and keep Network Level Authentication enabled.
-          Set-ItemProperty `
-            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
-            -Name 'fDenyTSConnections' -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name 'fDenyTSConnections' -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name 'UserAuthentication' -Value 1 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name 'SecurityLayer' -Value 1 -Force
 
-          Set-ItemProperty `
-            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-            -Name 'UserAuthentication' -Value 1 -Force
+          # Relax password complexity on this temporary runner
+          $cfg = Join-Path $env:TEMP 'secpol.cfg'
+          $db  = Join-Path $env:TEMP 'secpol.sdb'
+          secedit /export /cfg $cfg | Out-Null
+          if (Test-Path $cfg) {
+            (Get-Content $cfg) `
+              -replace 'PasswordComplexity\s*=\s*1', 'PasswordComplexity = 0' `
+              -replace 'MinimumPasswordLength\s*=\s*\d+', 'MinimumPasswordLength = 8' |
+              Set-Content $cfg -Encoding ASCII
+            secedit /configure /db $db /cfg $cfg /areas SECURITYPOLICY | Out-Null
+          }
+          net accounts /minpwlen:8 | Out-Null
 
-          Set-ItemProperty `
-            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-            -Name 'SecurityLayer' -Value 1 -Force
+          $pass = $env:RDP_PASSWORD
+          $securePassword = ConvertTo-SecureString $pass -AsPlainText -Force
 
-          $securePassword = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
           $user = Get-LocalUser -Name 'RDP' -ErrorAction SilentlyContinue
-
           if ($null -eq $user) {
-            New-LocalUser -Name 'RDP' -Password $securePassword `
-              -AccountNeverExpires -PasswordNeverExpires | Out-Null
+            try {
+              New-LocalUser -Name 'RDP' -Password $securePassword -AccountNeverExpires -PasswordNeverExpires | Out-Null
+            } catch {
+              $p = $pass -replace '"', ''
+              cmd /c "net user RDP `"$p`" /add /y"
+              if ($LASTEXITCODE -ne 0) { throw "Failed to create user RDP: $_" }
+            }
           } else {
-            Set-LocalUser -Name 'RDP' -Password $securePassword
+            try {
+              Set-LocalUser -Name 'RDP' -Password $securePassword
+            } catch {
+              $p = $pass -replace '"', ''
+              cmd /c "net user RDP `"$p`""
+              if ($LASTEXITCODE -ne 0) { throw "Failed to set RDP password: $_" }
+            }
           }
 
-          Add-LocalGroupMember -Group 'Remote Desktop Users' -Member 'RDP' `
-            -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group 'Users' -Member 'RDP' -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group 'Remote Desktop Users' -Member 'RDP' -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group 'Administrators' -Member 'RDP' -ErrorAction SilentlyContinue
 
-          # Permit RDP only from Tailscale's CGNAT address range.
-          Get-NetFirewallRule -DisplayName 'RDP only over Tailscale' `
-            -ErrorAction SilentlyContinue | Remove-NetFirewallRule
-
+          Get-NetFirewallRule -DisplayName 'RDP only over Tailscale' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
           New-NetFirewallRule `
             -DisplayName 'RDP only over Tailscale' `
             -Direction Inbound `
@@ -73,6 +90,9 @@ jobs:
 
           Set-Service -Name TermService -StartupType Automatic
           Start-Service -Name TermService
+
+          Write-Host "Administrators group:"
+          net localgroup Administrators
 
       - name: Show runner specifications
         shell: pwsh
@@ -95,7 +115,7 @@ jobs:
           Start-Process msiexec.exe `
             -ArgumentList @('/i', $msi, '/quiet', '/norestart') `
             -Wait
-          Remove-Item $msi -Force
+          Remove-Item $msi -Force -ErrorAction SilentlyContinue
 
       - name: Connect to Tailscale
         shell: pwsh
@@ -141,10 +161,9 @@ jobs:
           }
 
           Write-Host "RDP service is listening."
-          Write-Host "Connect from a device on the same Tailscale network:"
           Write-Host "Computer: $env:TAILSCALE_IP"
           Write-Host "Username: .\RDP"
-          Write-Host "Password: the value stored in GitHub secret RDP_PASSWORD"
+          Write-Host "Password: (RDP_PASSWORD secret)"
 
       - name: Keep runner available for this temporary session
         shell: pwsh
